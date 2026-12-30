@@ -2,10 +2,11 @@
 Top-level functions to process periscope drift trending.
 """
 
+import contextlib
 import logging
 import os
 import re
-import sys
+import tempfile
 import traceback
 import warnings
 from multiprocessing import Pool
@@ -86,7 +87,8 @@ def process_observation(obsid, work_dir, archive_dir, astromon_archive_dir, log_
     obsid : int
         Observation ID.
     work_dir : str
-        Working directory. If this is None, a temporary directory will be created.
+        Working directory. If this is None, a temporary directory is created and
+        removed when processing of this observation finishes.
         If it is not None, a subdirectory will be created to store temporary files.
     archive_dir : str
         Archive directory. The final location where to archive data for future use.
@@ -97,7 +99,19 @@ def process_observation(obsid, work_dir, archive_dir, astromon_archive_dir, log_
         Logging level. One of DEBUG, INFO, WARNING, ERROR, CRITICAL.
     """
     logger = basic_logger("periscope_drift", level=log_level)
-    with warnings.catch_warnings():
+    with contextlib.ExitStack() as stack:
+        if work_dir is None:
+            # Use an explicit temporary directory that is removed when this block exits,
+            # even if processing fails. Letting astromon create its own temporary
+            # directories leaves cleanup to garbage collection, which does not happen
+            # reliably in multiprocessing workers (they are terminated by Pool), so the
+            # directories pile up in /tmp.
+            work_dir = stack.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix=f"periscope_drift_{obsid}_", ignore_cleanup_errors=True
+                )
+            )
+        stack.enter_context(warnings.catch_warnings())
         warnings.filterwarnings(
             "ignore", message="A coordinate frame was not found for region"
         )
@@ -124,8 +138,7 @@ def process_observation(obsid, work_dir, archive_dir, astromon_archive_dir, log_
                 obs.periscope_drift.get_periscope_drift_data()
         except CiaoProcessFailure as exc:
             ok = False
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            msg = f"OBSID={obs.obsid} CIAO process fail: {exc_value}"
+            msg = f"OBSID={obsid} CIAO process fail: {exc}"
             logger.error(msg)
             for line in exc.lines:
                 level = (
@@ -133,8 +146,10 @@ def process_observation(obsid, work_dir, archive_dir, astromon_archive_dir, log_
                     if "ERROR" in line
                     else (logging.WARNING if "WARNING" in line else logging.DEBUG)
                 )
-                logger.log(level, f"OBSID={obs.obsid} CIAO process fail: {line}")
-            trace = traceback.extract_tb(exc_traceback)
+                logger.log(level, f"OBSID={obsid} CIAO process fail: {line}")
+            # Use exc.__traceback__ rather than storing sys.exc_info() in a local: the
+            # local creates a frame <-> traceback reference cycle that keeps `obs` alive.
+            trace = traceback.extract_tb(exc.__traceback__)
             for step in trace:
                 logger.debug(
                     f"OBSID={obsid}         in {step.filename}:{step.lineno}/{step.name}:"
@@ -143,9 +158,8 @@ def process_observation(obsid, work_dir, archive_dir, astromon_archive_dir, log_
         except Exception as exc:
             ok = False
             msg = f"OBSID={obsid} FAIL - skipped: {exc}"
-            exc_type, exc_value, exc_traceback = sys.exc_info()
-            logger.error(f"OBSID={obsid} {exc_type}: {exc_value}")
-            trace = traceback.extract_tb(exc_traceback)
+            logger.error(f"OBSID={obsid} {type(exc)}: {exc}")
+            trace = traceback.extract_tb(exc.__traceback__)
             for step in trace:
                 logger.error(
                     f"OBSID={obsid}         in {step.filename}:{step.lineno}/{step.name}:"
@@ -201,7 +215,8 @@ def run_multiprocess(
     show_progress : bool
         If True, show a progress bar.
     workdir : str
-        Working directory. If this is None, a temporary directory will be created.
+        Working directory. If this is None, a temporary directory is created and
+        removed when processing of this observation finishes.
         If it is not None, a subdirectory will be created to store temporary files.
 
     Returns
@@ -262,7 +277,8 @@ def process_interval(
     show_progress : bool
         If True, show a progress bar.
     workdir : str
-        Working directory. If this is None, a temporary directory will be created.
+        Working directory. If this is None, a temporary directory is created and
+        removed when processing of this observation finishes.
         If it is not None, a subdirectory will be created to store temporary files.
     no_output : bool
         If True, do not write output.
@@ -314,7 +330,8 @@ def process_obsids(
     show_progress : bool
         If True, show a progress bar.
     workdir : str
-        Working directory. If this is None, a temporary directory will be created.
+        Working directory. If this is None, a temporary directory is created and
+        removed when processing of this observation finishes.
         If it is not None, a subdirectory will be created to store temporary files.
     no_output : bool
         If True, do not write output.
